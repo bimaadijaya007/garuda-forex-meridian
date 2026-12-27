@@ -281,7 +281,16 @@ async function tick() {
   for (const inst of instruments) {
     const price = prices.get(inst.pair);
     if (!price) continue;
-    const target = flattening ? 0 : targetFrac(state.history[inst.symbol]) * equity;
+    // Until enough samples exist the signal is silent: hold whatever is open
+    // (e.g. a rotation slice) instead of treating "no signal" as "go flat".
+    if (!flattening && (state.history[inst.symbol] || []).length < 16 && state.rotation?.symbol !== inst.symbol) continue;
+    let frac = flattening ? 0 : targetFrac(state.history[inst.symbol]);
+    // The rotation slice is part of the target, so the signal does not undo it
+    // on the next tick; it is only released when the rotation moves on.
+    if (!flattening && state.rotation?.symbol === inst.symbol) {
+      frac = Math.max(-MAX_PAIR_FRAC, Math.min(MAX_PAIR_FRAC, frac + state.rotation.frac));
+    }
+    const target = frac * equity;
     try {
       if (await moveToward(inst, price, equity, positions, target, flattening ? 'final flatten' : 'signal')) traded = true;
     } catch (err) {
@@ -301,9 +310,12 @@ async function tick() {
       const pos = positions.get(inst.symbol) || { qty: 0 };
       const current = pos.qty * unit;
       const slice = equity * ROTATE_SLICE_FRAC;
-      const target = Math.abs(current) < slice * 0.5 ? slice : 0;
+      // Toggle: open the slice on this pair, or release it if it is already on.
+      const turningOn = state.rotation?.symbol !== inst.symbol;
+      const target = turningOn ? Math.max(current, slice) : 0;
       try {
         const sent = await moveToward(inst, price, equity, positions, target, 'rotation slice');
+        if (sent) state.rotation = turningOn ? { symbol: inst.symbol, frac: ROTATE_SLICE_FRAC } : null;
         if (sent || traded) {
           state.lastRotationAt = Date.now();
           state.rotationIdx += 1;
